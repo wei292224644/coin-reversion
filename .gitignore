@@ -1,0 +1,19 @@
+# 数据（快照会膨胀到几百 MB，用 scripts/ 重新拉取）
+data/raw/
+data/processed/
+
+# 实验记录（本地产物，随回测生成）
+experiments.sqlite
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# 系统/编辑器
+.DS_Store
