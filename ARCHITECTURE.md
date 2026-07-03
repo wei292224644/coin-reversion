@@ -1,8 +1,8 @@
 # BTC/ETH 均值回归量化回测系统架构
 
-> 目标：用免费/现成工具，跑通 BTC/ETH 均值回归策略的回测流程。
+> 目标：用免费/现成工具，跑通 BTC/ETH 均值回归策略的回测流程，最终产出**机会提醒**（不做自动下单）。
 > 原则：能免费就免费，能现成就现成，自己只做无法替代的拼接层。
-> 铁律：策略逻辑只写一遍（引擎无关的纯函数），回测和实盘共用同一份信号代码。
+> 铁律：策略逻辑只写一遍（引擎无关的纯函数），回测和实时提醒共用同一份信号代码。
 
 ---
 
@@ -10,15 +10,15 @@
 
 本系统不是全市场多因子研究平台，而是聚焦 **BTC/ETH 均值回归策略** 的最小可用回测链路。
 
-架构分为五层。与常见设计的区别在于：**信号层是引擎无关的纯函数库**，vectorbt（研究）和 freqtrade（实盘）只是两层薄适配器，谁都不许在适配器里写策略逻辑。这样避免"研究/实盘两套实现逐渐漂移、回测赚钱实盘对不上"的经典坑。
+架构分为五层。与常见设计的区别在于：**信号层是引擎无关的纯函数库**，vectorbt（回测研究）和实时提醒脚本（生产）只是两层薄封装，谁都不许在封装里写策略逻辑。这样避免"回测和实时两套实现逐渐漂移、回测赚钱实时对不上"的经典坑。系统不接交易所下单接口，最终产出是 Telegram 提醒卡片，出不出手由人决定。
 
 ```mermaid
 graph TD
     A[数据层] --> K[数据契约层 contract.py]
     K --> B[因子层]
     B --> C[信号层 纯函数]
-    C --> D1[vectorbt 适配器 研究]
-    C --> D2[freqtrade 适配器 实盘]
+    C --> D1[vectorbt 适配器 回测研究]
+    C --> D2[live_alert.py 实时提醒]
     D1 --> E[决策/报告层]
     D2 --> E
 
@@ -36,10 +36,10 @@ graph TD
 原始快照 (data/raw/, 按拉取日期版本化, 只增不改)
     ↓ scripts/build_dataset.py
 处理后数据 (data/processed/*.parquet, 含 available_at 延迟对齐)
-    ↓ signals/contract.py  validate()   ← 两个引擎共用同一入口
+    ↓ signals/contract.py  validate()   ← 两个调用方共用同一入口
 因子计算 compute_features()  →  信号计算 compute_signal()
     ↓                                   ↓
-vectorbt 回测 (研究)              freqtrade (模拟/实盘)
+vectorbt 回测 (研究)              live_alert.py (实时提醒)
     ↓                                   ↓
 实验记录 (experiments.sqlite)     Telegram 推送 + 失效检测
 ```
@@ -185,6 +185,8 @@ data/raw/glassnode/mvrv/snapshot_2026-07-02.parquet
 
 ### 4.3 仓位管理：单笔 + 组合两级
 
+以下仓位/止损数字是信号层算出的**建议值**，写进 Telegram 决策卡片供人工参考，不由程序自动下单执行。
+
 **单笔层：**
 - 信号强度决定目标仓位（0/25/50/75/100% 阶梯）
 - 最大单笔风险不超过本金 2%
@@ -217,8 +219,8 @@ BTC 和 ETH 相关性通常在 0.8 以上，两个仓位同时开多时实际风
                            │           │
               ┌────────────┘           └────────────┐
               ▼                                     ▼
-   backtest/vectorbt_engine.py         backtest/freqtrade_strategy.py
-   (薄壳: 喂数据、收结果)                 (薄壳: populate_* 里直接调用)
+   backtest/vectorbt_engine.py         scripts/live_alert.py
+   (薄壳: 喂数据、收结果)                 (薄壳: 拉最新数据、算信号、推送提醒)
 ```
 
 ### 5.2 数据契约
@@ -233,14 +235,14 @@ def validate(df: pd.DataFrame) -> pd.DataFrame:
     扩展列若带 available_at 时间戳, 在这里做延迟对齐(解决链上数据未来函数)。"""
 ```
 
-freqtrade 传入的 dataframe 和自己从 parquet 读的 dataframe 都先过同一个 `validate()`，下游代码不关心数据来源。延迟对齐只在契约层做一次，两个引擎自动一致。
+live_alert.py 实时拉取的 dataframe 和自己从 parquet 读的 dataframe 都先过同一个 `validate()`，下游代码不关心数据来源。延迟对齐只在契约层做一次，回测和实时提醒自动一致。
 
 ### 5.3 信号层接口
 
 ```python
 # signals/mean_reversion.py
 @dataclass(frozen=True)
-class Params:            # 从 config/strategy.yaml 加载, 两个引擎共用同一份
+class Params:            # 从 config/strategy.yaml 加载, 两个调用方共用同一份
     rsi_period: int = 14
     rsi_entry: float = 30
     funding_pct_window: int = 30
@@ -259,9 +261,9 @@ def compute_signal(df: pd.DataFrame, p: Params) -> pd.DataFrame:
     """
 ```
 
-输出**目标仓位**而不是"买/卖布尔信号"是刻意的：仓位阶梯（0/25/50/75/100%）用 entries/exits 表达不了分档加减仓，而 target_weight 两个引擎都能翻译。
+输出**目标仓位**而不是"买/卖布尔信号"是刻意的：仓位阶梯（0/25/50/75/100%）用 entries/exits 表达不了分档加减仓，而 target_weight 两个调用方（回测引擎和实时提醒脚本）都能翻译。
 
-### 5.4 两个薄适配器
+### 5.4 薄封装：回测与实时提醒
 
 **vectorbt 侧**（`from_orders` + `targetpercent` 天然支持仓位阶梯）：
 
@@ -276,35 +278,28 @@ pf = vbt.Portfolio.from_orders(
 )
 ```
 
-**freqtrade 侧**（非 OHLCV 数据不走 dataprovider，由数据层预先落 parquet 后 merge，社区验证过的最省事做法）：
+**实时提醒侧**（不下单，只在信号跨越阈值时推送决策卡片）：
 
 ```python
-# backtest/freqtrade_strategy.py
-class MeanReversion(IStrategy):
-    def populate_indicators(self, dataframe, metadata):
-        extra = load_extra_features(metadata["pair"], self.timeframe)  # funding/OI 从 parquet 读
-        dataframe = validate(dataframe.merge(extra, on="date", how="left"))
-        return compute_features(dataframe, self.params)   # ← 同一个纯函数
-
-    def populate_entry_trend(self, dataframe, metadata):
-        sig = compute_signal(dataframe, self.params)       # ← 同一个纯函数
-        dataframe["enter_long"] = (sig.target_weight > 0).astype(int)
-        return dataframe
-
-    def custom_stake_amount(self, ...):   # target_weight → 下单金额
-    def custom_stoploss(self, ...):       # stop_price → freqtrade 止损
+# scripts/live_alert.py — 由 Hermes cron 按主周期 (1h/4h) 触发
+df = validate(fetch_latest(symbol, timeframe))       # ccxt 拉最新已收盘K线 + merge 非OHLCV因子
+sig = compute_signal(compute_features(df, params), params)   # ← 与回测同一个纯函数
+last = sig.iloc[-1]
+if crosses_threshold(last, prev_state):               # 仓位方向从0变>0，或翻转
+    push_telegram_card(symbol, last)                  # score / 建议仓位 / 止损价
+    save_state(symbol, last)                           # 记录上次提醒状态，避免重复推送
 ```
 
-### 5.5 两个关键测试（架构成立的前提）
+### 5.5 关键测试（架构成立的前提）
 
 ```python
 # tests/test_no_lookahead.py — 截断不变性测试
 # compute_signal(df[:t]) 的最后一行, 必须等于 compute_signal(df_full) 在 t 处的值。
 # 只要有人写了未来函数, 这个测试立刻挂。对多个随机 t 断言。
 
-# tests/test_engine_parity.py — 引擎一致性测试
-# 同一段数据分别喂 vectorbt 和 freqtrade backtest,
-# 断言两边的入场时间戳序列一致(允许成交价因滑点模型不同有差异)。
+# tests/test_live_replay_parity.py — 实时数据路径一致性测试
+# 取历史某个时间点 t, 分别用 fetch_latest 风格的实时数据拼接路径和 load_parquet 回测路径构造 df,
+# 断言两边喂进 compute_signal 后在 t 处结果一致——防止实时数据拼接（merge/字段命名）悄悄漂移出回测验证过的行为。
 ```
 
 截断不变性测试同时是 2.4 节"未来信息隔离"的自动化执行机制，比人工 review 可靠得多。这两个测试挂了就不许合入新因子/新信号逻辑。
@@ -317,12 +312,11 @@ class MeanReversion(IStrategy):
 
 | 引擎 | 优点 | 缺点 | 适用场景 |
 |---|---|---|---|
-| **vectorbt** | 极速向量化、参数扫描强 | 无实盘能力；开源版更新放缓（作者转向收费 PRO 版） | 研究阶段 |
-| **freqtrade** | 币市专用、实盘就绪、社区大 | 多因子研究能力弱（用 5.4 的 merge 方案绕过） | 最终实盘 |
+| **vectorbt** | 极速向量化、参数扫描强 | 开源版更新放缓（作者转向收费 PRO 版） | 唯一回测引擎 |
 | backtrader | 通用、成熟 | 币市支持一般、速度慢 | 不推荐 |
-| qlib | 多因子研究强 | 数据格式固定、无实盘 | 不需要 |
+| qlib | 多因子研究强 | 数据格式固定 | 不需要 |
 
-**路径：** 研究阶段 vectorbt 快速验证因子 → 实盘阶段 freqtrade。两者共用第五章的信号层，迁移只是换适配器，不是重写策略。vectorbt 若遇维护/兼容问题，备选 `backtesting.py` 或社区 fork。
+**路径：** 只用 vectorbt 做历史验证，不接入实盘执行引擎（不做自动下单）。上线后用同一份信号层写一个轻量实时提醒脚本（见 7.1），是直接调用而不是"适配器"，不存在两套代码迁移的问题。vectorbt 若遇维护/兼容问题，备选 `backtesting.py` 或社区 fork。
 
 ### 6.2 回测必须考虑的成本
 
@@ -371,16 +365,28 @@ class MeanReversion(IStrategy):
 
 ## 七、决策层
 
-### 7.1 Jupyter Notebook 报告
+### 7.1 实时机会提醒（两级判断：规则初筛 + AI 终裁）
 
-每个策略输出：
+`scripts/live_alert.py` 由 Hermes cron 按主周期（1h/4h）触发，分两级：
+
+**第一级 — 量化规则初筛（确定性，被回测验证过）：**
+拉最新已收盘 K 线 → merge 非 OHLCV 因子 → `validate()` → `compute_features` / `compute_signal`（与回测同一份纯函数）→ `target_weight` 跨越阈值（0 变 >0，或方向翻转）产生**候选事件**。这一级逐 K 线跑，成本低，且是唯一被 `run_backtest.py` 历史回测检验过的部分。
+
+**第二级 — AI 定性终裁（只在候选事件触发时调用，不逐 K 线跑）：**
+把候选事件的量化依据（score、触发因子、近期走势）连同同期新闻/链上异动/宏观叙事喂给 LLM，由 AI 输出确认 / 降级 / 否决及理由。只有 AI 确认（或降级但仍达标）才推送 Telegram 决策卡片（score、建议仓位阶梯、止损价、AI 终裁理由），人工决定是否真的去交易所下单。系统本身不接下单接口，见 5.4。
+
+**已知架构妥协（必须显式承认）：** AI 终裁这一层无法用传统 holdout 回测验证——LLM 行为随模型版本变化、无法保证半年后重放出同一个判断，几万次历史调用的成本也不现实。因此第六章的回测结果衡量的是"规则初筛"的历史有效性（相当于假设 AI 永远确认），不包含 AI 终裁的实际增量效果。每次 AI 终裁的输入输出必须落一行日志（`decisions.sqlite`，仿 7.3 实验记录），靠积累的复核记录做事后人工审计，而不是假装它也被回测覆盖了。
+
+### 7.2 Jupyter Notebook 报告
+
+每个策略回测输出：
 - 收益曲线 vs buy-and-hold
 - 月度收益分布
 - 最大回撤区间标注
 - 因子 IC 和分组收益图
 - 交易记录明细
 
-### 7.2 实验记录（强制，防止"上周最优参数是啥来着"）
+### 7.3 实验记录（强制，防止"上周最优参数是啥来着"）
 
 每次回测自动落一行记录到 `experiments.sqlite`（或 CSV）：
 
@@ -390,7 +396,7 @@ run_id | 时间 | git commit | 数据快照日期 | Params 全量 JSON | 区间 
 
 写进 `run_backtest.py` 的出口处，不靠手动记。配合数据快照（2.3）和 git commit，任何一次历史实验都可精确复现。
 
-### 7.3 失效检测（自动化，不靠自觉）
+### 7.4 失效检测（自动化，不靠自觉）
 
 规则写死并由 cron 执行，不是一句口号：
 
@@ -398,11 +404,12 @@ run_id | 时间 | git commit | 数据快照日期 | Params 全量 JSON | 区间 
 - 连续 **3 个月**（12 周滚动窗口）跑输基准，或滚动最大回撤 > 25% → 自动 Telegram 告警"策略疑似失效，暂停加仓"
 - 告警后人工复盘决定是否停止实盘；恢复也需人工确认
 
-### 7.4 Telegram 推送
+### 7.5 Telegram 推送（统一通道）
 
-通过 Hermes cron 定时触发：
-- 每日/每周运行策略，生成决策卡片，推送到 Telegram
-- 复用同一通道推送：数据管道失败告警（2.5）、失效检测告警（7.3）
+通过 Hermes cron 定时触发，同一通道推送三类消息：
+- 机会提醒（7.1，主周期触发）
+- 数据管道失败告警（2.5）
+- 失效检测告警（7.4，每周）
 
 ---
 
@@ -420,11 +427,10 @@ coin-reversion/
 │   └── mean_reversion.py         # Params + compute_features + compute_signal
 ├── backtest/
 │   ├── vectorbt_engine.py        # vectorbt 薄适配器 (≤50 行)
-│   ├── freqtrade_strategy.py     # freqtrade 薄适配器
 │   └── metrics.py                # 绩效指标 (全部带单元测试)
 ├── tests/
 │   ├── test_no_lookahead.py      # 截断不变性 (未来函数防御, 必过)
-│   ├── test_engine_parity.py     # vectorbt/freqtrade 入场一致性 (必过)
+│   ├── test_live_replay_parity.py # 实时数据路径与回测路径一致性 (必过)
 │   ├── test_indicators.py        # 因子已知输入输出
 │   └── test_metrics.py           # 绩效指标已知输入输出
 ├── notebooks/
@@ -436,15 +442,17 @@ coin-reversion/
 │   ├── fetch_glassnode.py        # 拉 Glassnode 数据 → raw 快照
 │   ├── build_dataset.py          # raw 快照 → processed parquet
 │   ├── run_backtest.py           # 一键回测 (出口处写实验记录)
+│   ├── live_alert.py             # 实时机会提醒 (cron 按主周期跑, 不下单)
 │   └── check_decay.py            # 失效检测 (cron 每周跑)
 ├── config/
-│   └── strategy.yaml             # Params 唯一来源, 两个引擎共用
-├── experiments.sqlite            # 实验记录
+│   └── strategy.yaml             # Params 唯一来源, 两个调用方共用
+├── experiments.sqlite            # 实验记录 (回测)
+├── decisions.sqlite              # AI 终裁记录 (候选事件输入/输出, 供事后审计, 见 7.1)
 ├── requirements.txt
 └── README.md
 ```
 
-与原设计的差异：`factors/` 并入 `signals/indicators.py`（因子和信号共享数据契约与未来函数约束，拆开反而要跨包 import）；新增 `tests/`、`contract.py`、`build_dataset.py`、`check_decay.py`、`experiments.sqlite`。
+与原设计的差异：`factors/` 并入 `signals/indicators.py`（因子和信号共享数据契约与未来函数约束，拆开反而要跨包 import）；新增 `tests/`、`contract.py`、`build_dataset.py`、`check_decay.py`、`experiments.sqlite`；2026-07-03 砍掉 `freqtrade_strategy.py` 和 `test_engine_parity.py`，新增 `live_alert.py`、`test_live_replay_parity.py`、`decisions.sqlite`（见文档末尾状态说明）。
 
 ---
 
@@ -477,13 +485,13 @@ coin-reversion/
 - Glassnode 免费指标接入（available_at 延迟对齐）
 - CryptoPanic/Reddit 情绪，作为仓位过滤条件
 
-### Phase 4：实盘准备（未来）
+### Phase 4：实时机会提醒上线（未来）
 
-- freqtrade 适配器 + `test_engine_parity.py`（信号层不动，只写适配器）
 - holdout 区最终验证，**只跑一次**
-- 小资金模拟盘 → 实盘
-- Hermes cron：每周 `check_decay.py` + Telegram 推送
-- TradingAgents 定性验证层（可选）
+- `scripts/live_alert.py` + `test_live_replay_parity.py`（信号层不动，只写实时数据路径）——先实现第一级规则初筛，跑通端到端推送
+- 接入 AI 终裁层（第一级候选事件 → LLM 读同期新闻/链上/宏观 → 确认/降级/否决，见 7.1）+ `decisions.sqlite` 复核日志
+- Hermes cron：主周期（1h/4h）跑 `live_alert.py`；每周额外跑 `check_decay.py`，都走 Telegram 推送
+- 明确不做：自动下单、交易所执行接口
 
 ---
 
@@ -506,10 +514,10 @@ coin-reversion/
 
 | 纪律 | 执行机制 |
 |---|---|
-| 先回测，再模拟，再实盘 | Phase 顺序 |
+| 先回测验证，再上线实时提醒（不做自动下单） | Phase 顺序 |
 | 不用未来数据 | `test_no_lookahead.py` + available_at 对齐 |
 | 不过度优化 | holdout 只跑一次 + 参数数量 ≤ 6 |
-| 研究/实盘逻辑一致 | 共享信号层 + `test_engine_parity.py` |
+| 回测/实时提醒逻辑一致 | 共享信号层 + `test_live_replay_parity.py` |
 | 失效就停 | `check_decay.py` 每周 cron + Telegram 告警 |
 | 实验可复现 | raw 快照 + git commit + 实验记录 |
 
@@ -521,11 +529,11 @@ coin-reversion/
 |---|---|---|---|
 | 数据获取 | Binance API + ccxt | 免费 | |
 | 链上数据 | Glassnode 免费 tier | 部分免费 | |
-| 新闻情绪 | CryptoPanic + LLM | 免费（LLM token 费） | |
+| 新闻情绪 | CryptoPanic + LLM | 免费（LLM token 费） | 因子层, 输出情绪分数 |
+| AI 终裁 | LLM (Claude/GPT) | token 费 | 决策层, 只审候选事件, 不参与回测 (见 7.1) |
 | 技术面因子 | pandas-ta | 免费开源 | 优先；性能不够再切 ta-lib |
 | 本地查询 | DuckDB | 免费开源 | 直接 SQL 查 parquet |
-| 回测研究 | vectorbt | 免费开源 | 开源版更新放缓，备选 backtesting.py |
-| 实盘交易 | freqtrade | 免费开源 | |
+| 回测研究 | vectorbt | 免费开源 | 开源版更新放缓，备选 backtesting.py；不接实盘执行 |
 | 绩效归因 | quantstats | 免费开源 | |
 | 实验记录 | SQLite | 免费 | |
 | 报告 | Jupyter Notebook | 免费 | |
@@ -537,7 +545,6 @@ coin-reversion/
 ## 十二、来源与引用
 
 - Binance API 文档: https://binance-docs.github.io/apidocs/
-- freqtrade: https://github.com/freqtrade/freqtrade
 - vectorbt: https://github.com/polakowo/vectorbt
 - pandas-ta: https://github.com/twopirllc/pandas-ta
 - quantstats: https://github.com/ranaroussi/quantstats
@@ -549,5 +556,5 @@ coin-reversion/
 ---
 
 *创建时间：2026-07-02*
-*状态：架构设计 v2（整合评审结论 + 信号层接口设计），待 Phase 0 实施*
+*状态：架构设计 v2.1（整合评审结论 + 信号层接口设计；2026-07-03 砍掉 freqtrade/自动下单，最终产出改为实时机会提醒），待 Phase 0 实施*
 *前身：知识库笔记《BTC_ETH_量化回测系统架构》*
